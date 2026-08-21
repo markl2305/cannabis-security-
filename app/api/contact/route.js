@@ -1,10 +1,22 @@
 import { NextResponse } from "next/server";
+import { rateLimit, getClientIp, escapeHtml, isPlausibleEmail } from "@/lib/mail-guard";
 import { Resend } from "resend";
 
 const resendApiKey = process.env.RESEND_API_KEY;
 const resend = resendApiKey ? new Resend(resendApiKey) : null;
 
 export async function POST(req) {
+  // ⚠ VOLUME BOUND (audit F-0056) — fixed-window, per-isolate, per-IP. Bounds one noisy
+  // sender; does nothing against a distributed one. The recipient authority is removed at
+  // the autoresponder below, not here.
+  const ip = getClientIp(req.headers);
+  const ipGate = rateLimit(`contact:ip:${ip}`, 5, 60_000);
+  if (!ipGate.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Too many requests. Please try again shortly." },
+      { status: 429, headers: { "Retry-After": String(Math.ceil((ipGate.resetAt - Date.now()) / 1000)) } }
+    );
+  }
   try {
     const body = await req.json();
 
@@ -87,12 +99,19 @@ export async function POST(req) {
         process.env.CHECKLIST_URL ||
         "https://security.callordut.com/Cannabis%20Facility%20Security%20Readiness%20Checklist.pdf";
       try {
+        // Autoresponder: the ONLY caller-named recipient here (audit F-0056).
+        if (!isPlausibleEmail(email)) {
+          return NextResponse.json({ ok: true }, { status: 200 });
+        }
+        if (!rateLimit(`contact:to:${String(email).toLowerCase()}`, 3, 3_600_000).allowed) {
+          return NextResponse.json({ ok: true }, { status: 200 });
+        }
         await resend.emails.send({
           from: fromAddress,
           to: email,
           subject: "Your Cannabis Security Checklist",
           html: `
-            <p>Hi ${name.split(" ")[0] || "there"},</p>
+            <p>Hi ${escapeHtml(name.split(" ")[0] || "there", 60)},</p>
             <p>Here is your Cannabis Security Readiness Checklist:</p>
             <p><a href="${checklistUrl}">${checklistUrl}</a></p>
             <p>If you’d like us to review your facility for compliance, reply here or book a free assessment on our site.</p>

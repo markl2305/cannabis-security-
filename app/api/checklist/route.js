@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { rateLimit, getClientIp, escapeHtml, isPlausibleEmail } from "@/lib/mail-guard";
 import { Resend } from "resend";
 
 const resendApiKey = process.env.RESEND_API_KEY;
@@ -9,6 +10,17 @@ const CHECKLIST_URL =
   "https://security.callordut.com/Cannabis%20Facility%20Security%20Readiness%20Checklist.pdf";
 
 export async function POST(req) {
+  // ⚠ VOLUME BOUND (audit F-0056) — fixed-window, per-isolate, per-IP. Bounds one noisy
+  // sender; does nothing against a distributed one. The recipient authority is removed at
+  // the autoresponder below, not here.
+  const ip = getClientIp(req.headers);
+  const ipGate = rateLimit(`checklist:ip:${ip}`, 5, 60_000);
+  if (!ipGate.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Too many requests. Please try again shortly." },
+      { status: 429, headers: { "Retry-After": String(Math.ceil((ipGate.resetAt - Date.now()) / 1000)) } }
+    );
+  }
   try {
     const body = await req.json();
 
@@ -64,13 +76,23 @@ export async function POST(req) {
       );
     }
 
+    // Autoresponder: the ONLY caller-named recipient on this route (audit F-0056).
+    // Validated, and windowed per-recipient so the same victim cannot be mailed
+    // repeatedly from rotating sources.
+    if (!isPlausibleEmail(email)) {
+      return NextResponse.json({ ok: true }, { status: 200 });
+    }
+    if (!rateLimit(`checklist:to:${String(email).toLowerCase()}`, 3, 3_600_000).allowed) {
+      return NextResponse.json({ ok: true }, { status: 200 });
+    }
+
     // Send a direct checklist email to the requester only
     await resend.emails.send({
       from: fromAddress,
       to: email,
       subject: "Your Cannabis Security Checklist",
       html: `
-        <p>Hi ${name.split(" ")[0] || "there"},</p>
+        <p>Hi ${escapeHtml(name.split(" ")[0] || "there", 60)},</p>
         <p>Here is your Cannabis Security Inspection Checklist:</p>
         <p><a href="${CHECKLIST_URL}">${CHECKLIST_URL}</a></p>
         <p>If you’d like us to review your facility for compliance, reply here or book a free assessment on our site.</p>
